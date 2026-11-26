@@ -18,10 +18,11 @@ from) — it never bundles or mirrors them. PolyTrack itself belongs to Kodub.
 ## Install
 
 1. Install the [Tampermonkey](https://www.tampermonkey.net/) browser extension.
-2. Open `chauffeur.user.js` raw on GitHub and Tampermonkey should offer to install it, or copy
-   its contents into a new script via Tampermonkey's dashboard ("Create a new script").
-3. Play PolyTrack. An "AI" button should appear in the in-game toolbar, and a small "Chauffeur
-   debug" panel in the top-right corner of the page.
+2. Click this install link (or paste it into your browser): **[chauffeur.user.js](https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js)**
+   — Tampermonkey detects the `.user.js` file and opens its install screen automatically.
+3. Play PolyTrack (e.g. from [kodub.itch.io/polytrack](https://kodub.itch.io/polytrack)). An "AI"
+   button should appear in the in-game toolbar, and a small "Chauffeur debug" panel in the
+   top-right corner of the page.
 
 ## Why this needed real reverse-engineering, and what's fragile about it
 
