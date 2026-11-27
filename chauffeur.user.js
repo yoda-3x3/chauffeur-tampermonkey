@@ -12,6 +12,7 @@
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_listValues
+// @grant        unsafeWindow
 // @updateURL    https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
 // @downloadURL  https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
 // ==/UserScript==
@@ -90,8 +91,20 @@
   const log = (...a) => console.log('[chauffeur-standalone]', ...a);
   const warn = (...a) => console.warn('[chauffeur-standalone]', ...a);
 
+  // v0.4.0 added @grant'ed GM_* calls for the dashboard below - Tampermonkey (and most other
+  // userscript managers) respond to ANY non-"none" @grant by moving the WHOLE script into a
+  // sandboxed JS realm, where `window`/`globalThis` stop being the real page's: `window.Worker =`
+  // would then only override the SANDBOX's own copy, and `globalThis.ptai` would read undefined
+  // forever even though the real page's `window.ptai` (set by page.js, a real injected <script>
+  // tag, so it always runs in the real page world) is genuinely there - confirmed live: this
+  // silently broke the AI entirely (debug panel rendered, but `waitForApi()` never found `ptai`,
+  // and no worker was ever intercepted). `unsafeWindow` is the sandbox's own escape hatch back to
+  // the real page's window; `document`/`location` are untouched by sandboxing (always the real
+  // page's) so they don't need this.
+  const UW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
   // Cosmetic/identifying config some PolyTrack builds read; harmless if ignored.
-  window.polytrackModConfiguration = { modName: 'Chauffeur', author: 'cwcinc (standalone port)', unblocked: true };
+  UW.polytrackModConfiguration = { modName: 'Chauffeur', author: 'cwcinc (standalone port)', unblocked: true };
 
   // ---------------------------------------------------------------------------------------------
   // 1. Pull the sim-worker mixins straight out of upstream's own main.mod.js.
@@ -502,11 +515,11 @@
   //    the game's (synchronous) `new Worker(...)` call while we fetch/patch asynchronously.
   // ---------------------------------------------------------------------------------------------
 
-  const NativeWorker = window.Worker;
+  const NativeWorker = UW.Worker;
   const SIM_WORKER_RE = /simulation_worker[^/]*\.bundle\.js(?:[?#].*)?$/i;
 
   function registerWithBus(worker) {
-    const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
+    const bus = UW.__ptai || (UW.__ptai = { workers: [], onWorker: null });
     bus.workers.push(worker);
     if (bus.onWorker) bus.onWorker(worker);
   }
@@ -542,7 +555,7 @@
     }
   }
 
-  window.Worker = function (scriptURL, options) {
+  UW.Worker = function (scriptURL, options) {
     let resolved;
     try {
       resolved = new URL(scriptURL, location.href).href;
@@ -570,7 +583,7 @@
     registerWithBus(deferred);
     return deferred;
   };
-  window.Worker.prototype = NativeWorker.prototype;
+  UW.Worker.prototype = NativeWorker.prototype;
 
   // ---------------------------------------------------------------------------------------------
   // 3. Load upstream's own main-thread glue: gives us the AI toggle button and decision HUD for
@@ -717,7 +730,7 @@
 
   let rayMap = null;
   function wireUpRayMapListener() {
-    const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
+    const bus = UW.__ptai || (UW.__ptai = { workers: [], onWorker: null });
     const attach = (worker) => {
       worker.addEventListener('message', (e) => {
         const msg = e.data;
@@ -757,7 +770,7 @@
   let exploreStatsListeners = [];
   let trackInfoListeners = [];
   function wireUpExploreListener() {
-    const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
+    const bus = UW.__ptai || (UW.__ptai = { workers: [], onWorker: null });
     const attach = (worker) => {
       worker.addEventListener('message', (e) => {
         const msg = e.data;
@@ -847,7 +860,7 @@
 
   if (hasGM) {
     setInterval(() => updateDashboardRecord(exploreStats), 3000);
-    window.addEventListener('beforeunload', () => {
+    UW.addEventListener('beforeunload', () => {
       try {
         GM_deleteValue(DASHBOARD_KEY_PREFIX + dashboardSessionId);
       } catch (e) {}
@@ -861,7 +874,7 @@
   //    something it never saw in training (the lookahead distances) - both are here because
   //    both were asked for, with that distinction called out instead of hidden.
   // ---------------------------------------------------------------------------------------------
-  window.addEventListener('load', () => setTimeout(injectDebugPanel, 500));
+  UW.addEventListener('load', () => setTimeout(injectDebugPanel, 500));
 
   function injectDebugPanel() {
     if (document.getElementById('chauffeur-debug-panel')) return;
@@ -959,14 +972,14 @@
     }
 
     function sendAiMessage(extra) {
-      const bus = globalThis.__ptai;
+      const bus = UW.__ptai;
       if (!bus) return;
       for (const w of bus.workers) w.postMessage({ messageType: 'aiTuning', ...extra });
     }
     const broadcastTuning = (params) => sendAiMessage({ params });
 
     const waitForApi = () => {
-      const api = globalThis.ptai;
+      const api = UW.ptai;
       if (!api) {
         setTimeout(waitForApi, 300);
         return;
