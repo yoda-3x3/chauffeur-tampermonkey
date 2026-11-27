@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.1
+// @version      0.3.2
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -710,18 +710,41 @@
       'position:fixed;top:12px;right:12px;z-index:999999;width:280px;' +
       'background:#111a3acc;color:#dfe4ff;font:12px/1.4 monospace;' +
       'border:1px solid #4a63a8;border-radius:8px;padding:10px;backdrop-filter:blur(4px);' +
-      'max-height:92vh;overflow:auto;';
+      'max-height:92vh;overflow:auto;transition:width 0.15s ease;';
 
-    const title = document.createElement('div');
-    title.textContent = 'Chauffeur debug';
-    title.style.cssText = 'font-weight:bold;margin-bottom:6px;cursor:pointer;';
-    let collapsed = false;
+    const titleRow = document.createElement('div');
+    titleRow.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;' +
+      'cursor:pointer;user-select:none;';
+    const titleText = document.createElement('span');
+    titleText.textContent = 'Chauffeur debug';
+    titleText.style.cssText = 'font-weight:bold;';
+    const chevron = document.createElement('span');
+    chevron.style.cssText = 'font-weight:bold;opacity:0.8;margin-left:8px;';
+    titleRow.append(titleText, chevron);
+
     const body = document.createElement('div');
-    title.addEventListener('click', () => {
-      collapsed = !collapsed;
+    let collapsed = false;
+    try {
+      collapsed = localStorage.getItem('chauffeur-panel-collapsed') === '1';
+    } catch (e) {}
+
+    function applyCollapsed() {
       body.style.display = collapsed ? 'none' : '';
+      chevron.textContent = collapsed ? '▸' : '▾';
+      panel.style.width = collapsed ? 'auto' : '280px';
+      titleRow.style.marginBottom = collapsed ? '0' : '6px';
+    }
+    applyCollapsed();
+
+    titleRow.addEventListener('click', () => {
+      collapsed = !collapsed;
+      applyCollapsed();
+      try {
+        localStorage.setItem('chauffeur-panel-collapsed', collapsed ? '1' : '0');
+      } catch (e) {}
     });
-    panel.appendChild(title);
+    panel.appendChild(titleRow);
     panel.appendChild(body);
 
     const canvas = document.createElement('canvas');
