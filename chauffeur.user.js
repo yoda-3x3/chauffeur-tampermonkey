@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.3
+// @version      0.3.4
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -86,6 +86,7 @@
 
   const log = (...a) => console.log('[chauffeur-standalone]', ...a);
   const warn = (...a) => console.warn('[chauffeur-standalone]', ...a);
+  log('script version 0.3.4 active');
 
   // Cosmetic/identifying config some PolyTrack builds read; harmless if ignored.
   window.polytrackModConfiguration = { modName: 'Chauffeur', author: 'cwcinc (standalone port)', unblocked: true };
@@ -249,6 +250,11 @@
       '              }\n' +
       '              if ("enabled" in p) {\n' +
       '                __explore.enabled = !!p.enabled;\n' +
+      '                try {\n' +
+      '                  console.log("[chauffeur-explore] wrap guard:", { wrapped: __explore.wrapped, ' +
+      'hasAiDriver: !!aiDriver, hasController: !!(aiDriver && aiDriver.controller), ' +
+      'beginDecisionType: aiDriver && aiDriver.controller ? typeof aiDriver.controller.beginDecision : "n/a" });\n' +
+      '                } catch (e4) {}\n' +
       '                if (__explore.enabled && !__explore.wrapped && aiDriver && aiDriver.controller && ' +
       'typeof aiDriver.controller.beginDecision === "function") {\n' +
       '                  __explore.wrapped = true;\n' +
