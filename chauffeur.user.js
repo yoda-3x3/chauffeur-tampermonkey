@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.2
+// @version      0.3.3
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -254,8 +254,17 @@
       '                  __explore.wrapped = true;\n' +
       '                  const orig = aiDriver.controller.beginDecision.bind(aiDriver.controller);\n' +
       '                  __exploreStartAttempt();\n' +
+      '                  let __exploreDebugSent = false;\n' +
       '                  aiDriver.controller.beginDecision = function (carState, decision) {\n' +
       '                    try {\n' +
+      '                      if (!__exploreDebugSent) {\n' +
+      '                        __exploreDebugSent = true;\n' +
+      '                        try {\n' +
+      '                          postMessage({ messageType: "aiExploreDebug", carStateType: typeof carState, ' +
+      'carStateKeys: carState ? Object.keys(carState) : null, nextCheckpointIndex: carState ? carState.nextCheckpointIndex : undefined, ' +
+      'decisionKeys: decision ? Object.keys(decision) : null });\n' +
+      '                        } catch (e3) {}\n' +
+      '                      }\n' +
       '                      if (__explore.enabled && carState && Number.isFinite(carState.nextCheckpointIndex)) {\n' +
       '                        const bin = carState.nextCheckpointIndex;\n' +
       '                        if (bin > __explore.attempt.maxCkpt) {\n' +
