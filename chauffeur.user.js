@@ -1,14 +1,17 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.5
+// @version      0.4.0
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
 // @match        *://*.kodub.com/*
 // @match        *://*.crazygames.com/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
 // @updateURL    https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
 // @downloadURL  https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
 // ==/UserScript==
@@ -187,14 +190,30 @@
   // learn to cut corners tighter (or wider) than the trained model alone would, including,
   // possibly, finding an actual shortcut if one exists near a checkpoint. It only persists for
   // the current page session (see README for why cross-session persistence isn't in this pass).
+  //
+  // v0.4.0 adds two more reward signals on top of "how far before stuck", both read from data the
+  // trained backend already computes (not reverse-engineered): a positive, time-scaled reward for
+  // actually finishing a lap (`kind: "lap"`, reward dominated by lap time, not just checkpoints),
+  // and a running penalty on `decision.diag.lateral` - the AI's own lateral distance from
+  // whatever centerline it's currently tracking. Confirmed from main.mod.js's own
+  // `_worldRecordCenterline()`: when the attached track has a leaderboard entry and a *verified*
+  // replay of it exists, that centerline IS the world-record line (not the trained model's
+  // learned-average line) - so `lateral` doubles as "distance from the WR ghost" for free,
+  // whenever the backend picked a WR-based centerline (see TRACKINFO_MIXIN below for how we
+  // learn which one it picked). No separate ghost-decode pipeline needed: upstream's own
+  // leaderboard-fetch + replay-decode + centerline-build chain already runs before every attach
+  // if `t.id`/`t.code` are set (confirmed: they are, from aiAttach's own `track.getId()` call) -
+  // this just teaches the exploration loop to care about its output.
   const EXPLORE_INIT_MIXIN = {
     type: 'INSERT',
     token: '',
     func:
-      'let __explore = { enabled: false, sigma: 0.08, alpha: 0.15, stuckMs: 8000, wrapped: false, ' +
-      'theta: new Map(), attempt: null, baseline: 0, attempts: 0, bestReward: -Infinity };\n' +
+      'let __explore = { enabled: false, sigma: 0.08, alpha: 0.15, stuckMs: 8000, lapBonus: 50, ' +
+      'timeWeight: 1, lateralWeight: 0.3, wrapped: false, theta: new Map(), attempt: null, ' +
+      'baseline: 0, attempts: 0, bestReward: -Infinity, bestLapSec: null };\n' +
       'function __exploreStartAttempt() {\n' +
-      '  __explore.attempt = { lastProgressAt: Date.now(), maxCkpt: -1, epsilon: new Map() };\n' +
+      '  __explore.attempt = { lastProgressAt: Date.now(), startedAt: Date.now(), maxCkpt: -1, ' +
+      'epsilon: new Map(), sumAbsLateral: 0, lateralSamples: 0, finished: false };\n' +
       '}\n' +
       'function __exploreSample(bin) {\n' +
       '  if (!__explore.attempt.epsilon.has(bin)) {\n' +
@@ -204,7 +223,7 @@
       '  }\n' +
       '  return __explore.attempt.epsilon.get(bin);\n' +
       '}\n' +
-      'function __exploreEndAttempt(reward) {\n' +
+      'function __exploreEndAttempt(reward, kind, lapSec) {\n' +
       '  const a = __explore.attempt;\n' +
       '  if (!a) return;\n' +
       '  const advantage = reward - __explore.baseline;\n' +
@@ -215,9 +234,13 @@
       '  __explore.baseline = __explore.baseline * 0.9 + reward * 0.1;\n' +
       '  __explore.attempts += 1;\n' +
       '  if (reward > __explore.bestReward) __explore.bestReward = reward;\n' +
+      '  if (kind === "lap" && Number.isFinite(lapSec) && (__explore.bestLapSec == null || lapSec < __explore.bestLapSec)) {\n' +
+      '    __explore.bestLapSec = lapSec;\n' +
+      '  }\n' +
       '  try {\n' +
       '    postMessage({ messageType: "aiExploreStats", attempts: __explore.attempts, baseline: __explore.baseline, ' +
-      'bestReward: __explore.bestReward, thetaSize: __explore.theta.size, lastReward: reward });\n' +
+      'bestReward: __explore.bestReward, thetaSize: __explore.theta.size, lastReward: reward, ' +
+      'lastKind: kind || "stuck", lastLapSec: Number.isFinite(lapSec) ? lapSec : null, bestLapSec: __explore.bestLapSec });\n' +
       '  } catch (e) {}\n' +
       '  __exploreStartAttempt();\n' +
       '}\n',
@@ -241,6 +264,9 @@
       '              if ("sigma" in p) __explore.sigma = +p.sigma;\n' +
       '              if ("alpha" in p) __explore.alpha = +p.alpha;\n' +
       '              if ("stuckMs" in p) __explore.stuckMs = +p.stuckMs;\n' +
+      '              if ("lapBonus" in p) __explore.lapBonus = +p.lapBonus;\n' +
+      '              if ("timeWeight" in p) __explore.timeWeight = +p.timeWeight;\n' +
+      '              if ("lateralWeight" in p) __explore.lateralWeight = +p.lateralWeight;\n' +
       '              if (r.resetLearning) {\n' +
       '                __explore.theta = new Map();\n' +
       '                __explore.baseline = 0;\n' +
@@ -265,8 +291,17 @@
       // decision HUD is on (same default as this panel's "Show decision HUD" toggle), so this
       // reads from `decision`, not `carState`.
       '                      const nci = decision && decision.diag ? decision.diag.nci : undefined;\n' +
+      // `decision.diag.lateral` is the AI's own lateral distance from whatever centerline the
+      // backend picked for this track (trained-average OR, when a verified WR replay exists for
+      // it, the world-record line itself - see TRACKINFO_MIXIN/README). Accumulated here so both
+      // ending paths below can penalize "far from the line" the same way they penalize "stuck".
+      '                      const lateral = decision && decision.diag ? decision.diag.lateral : undefined;\n' +
       '                      if (__explore.enabled && Number.isFinite(nci)) {\n' +
       '                        const bin = nci;\n' +
+      '                        if (Number.isFinite(lateral)) {\n' +
+      '                          __explore.attempt.sumAbsLateral += Math.abs(lateral);\n' +
+      '                          __explore.attempt.lateralSamples += 1;\n' +
+      '                        }\n' +
       '                        if (bin > __explore.attempt.maxCkpt) {\n' +
       '                          __explore.attempt.maxCkpt = bin;\n' +
       '                          __explore.attempt.lastProgressAt = Date.now();\n' +
@@ -275,11 +310,30 @@
       '                        const bias = (__explore.theta.get(bin) || 0) + eps;\n' +
       '                        const biasedSteer = Math.max(-1, Math.min(1, (decision.steer || 0) + bias));\n' +
       '                        decision = Object.assign({}, decision, { steer: biasedSteer });\n' +
-      '                        const stuckFor = Date.now() - __explore.attempt.lastProgressAt;\n' +
-      '                        if (stuckFor > __explore.stuckMs) {\n' +
-      '                          const reward = __explore.attempt.maxCkpt - stuckFor / 60000;\n' +
-      '                          __exploreEndAttempt(reward);\n' +
-      '                          try { postMessage({ messageType: "aiExploreRestart" }); } catch (e) {}\n' +
+      '                        const avgLateral = __explore.attempt.lateralSamples ? ' +
+      '__explore.attempt.sumAbsLateral / __explore.attempt.lateralSamples : 0;\n' +
+      // Lap-finish detection: nci wrapping back to (near) 0 after the attempt has visibly made it
+      // partway round the track is the only finish signal available here - carState/decision never
+      // carry an explicit "lap complete" flag live (same gap as the missing nextCheckpointIndex
+      // that v0.3.5 worked around). The age/maxCkpt guards exist only to not mistake "just
+      // started, nci is still 0" for "just finished a lap". Unverified against a real multi-lap
+      // run - see README.
+      '                        const age = Date.now() - __explore.attempt.startedAt;\n' +
+      '                        if (!__explore.attempt.finished && bin === 0 && __explore.attempt.maxCkpt >= 2 && age > 3000) {\n' +
+      '                          __explore.attempt.finished = true;\n' +
+      '                          const lapSec = age / 1000;\n' +
+      '                          const reward = __explore.lapBonus + __explore.attempt.maxCkpt - ' +
+      'lapSec * __explore.timeWeight - avgLateral * __explore.lateralWeight;\n' +
+      '                          __exploreEndAttempt(reward, "lap", lapSec);\n' +
+      '                          try { postMessage({ messageType: "aiExploreRestart", reason: "lap" }); } catch (e) {}\n' +
+      '                        } else if (!__explore.attempt.finished) {\n' +
+      '                          const stuckFor = Date.now() - __explore.attempt.lastProgressAt;\n' +
+      '                          if (stuckFor > __explore.stuckMs) {\n' +
+      '                            const reward = __explore.attempt.maxCkpt - stuckFor / 60000 - ' +
+      'avgLateral * __explore.lateralWeight;\n' +
+      '                            __exploreEndAttempt(reward, "stuck");\n' +
+      '                            try { postMessage({ messageType: "aiExploreRestart", reason: "stuck" }); } catch (e) {}\n' +
+      '                          }\n' +
       '                        }\n' +
       '                      }\n' +
       '                    } catch (err) {\n' +
@@ -292,6 +346,27 @@
       '              }\n' +
       '              return;\n' +
       '            }\n',
+  };
+
+  // Surfaces what centerline the trained backend actually picked for the current track, so the
+  // debug panel can show whether exploration's `lateral` reward (above) is tracking the trained
+  // model's own line or - when a verified world-record replay exists for this track - the WR
+  // ghost's line instead. Targets the exact `aiLog(2, info.model + " / " + info.centerlineSource +
+  // ...)` call inside upstream's own `aiAttach()` (itself one of the sim-worker mixins we already
+  // splice in above, at the token's own position in the ALREADY-PATCHED source - hence this mixin
+  // is applied after `mixins.forEach(...)` below, not inside it). `info.centerlineSource` is
+  // upstream's own string, e.g. "route from run <id>, verified" for a WR-derived line vs.
+  // "cached-empirical" / "model" for a fallback - read directly from `_worldRecordCenterline()`'s
+  // own return value, not guessed. Unverified against a real track with existing leaderboard
+  // entries - see README.
+  const TRACKINFO_MIXIN = {
+    type: 'INSERT',
+    token:
+      'aiLog(2,info.model+" / "+info.centerlineSource+(info.degraded?" (degraded)":"")+' +
+      '" / "+info.arcLength+" m"+(aiEnabled?"":" - off"))',
+    func:
+      ';try { postMessage({ messageType: "aiTrackInfo", model: info.model, centerlineSource: info.centerlineSource, ' +
+      'degraded: !!info.degraded, arcLength: info.arcLength }); } catch (e) {}',
   };
 
   // ---------------------------------------------------------------------------------------------
@@ -413,6 +488,7 @@
     patched = applyMixin(patched, TUNING_MIXIN, 'aiTuning (local addition)');
     patched = applyMixin(patched, EXPLORE_INIT_MIXIN, 'explore init (local addition)');
     patched = applyMixin(patched, EXPLORE_MSG_MIXIN, 'explore message handler (local addition)');
+    patched = applyMixin(patched, TRACKINFO_MIXIN, 'track info readout (local addition)');
 
     const baseDir = originalUrl.slice(0, originalUrl.lastIndexOf('/') + 1);
     patched = buildRelativeUrlShim(baseDir) + patched;
@@ -666,9 +742,20 @@
   // "restarting" here means simulating the same key the game's own instructions name for it: R.
   // Confirmed live: dispatching that synthetic keydown/keyup while the game's own "stuck" prompt
   // is showing does make it respawn at the last checkpoint, same as a real keypress would.
+  //
+  // v0.4.0: a restart can now also be requested with `reason: "lap"` (the worker finished a full
+  // lap rather than getting stuck). What screen/prompt the game shows after crossing the finish
+  // line live has NOT been confirmed the way the "stuck" prompt + R was - so this also tries
+  // Enter, in case finishing shows a results/continue screen R doesn't dismiss. Fails soft either
+  // way: worst case this is a no-op keypress and the user restarts that one lap manually.
   // ---------------------------------------------------------------------------------------------
-  const exploreStats = { attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null };
+  const exploreStats = {
+    attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null,
+    lastKind: null, lastLapSec: null, bestLapSec: null,
+  };
+  const trackInfoStats = { model: null, centerlineSource: null, degraded: false, arcLength: null };
   let exploreStatsListeners = [];
+  let trackInfoListeners = [];
   function wireUpExploreListener() {
     const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
     const attach = (worker) => {
@@ -678,11 +765,17 @@
         if (msg.messageType === 'aiExploreStats') {
           Object.assign(exploreStats, msg);
           exploreStatsListeners.forEach((fn) => fn(exploreStats));
+        } else if (msg.messageType === 'aiTrackInfo') {
+          Object.assign(trackInfoStats, msg);
+          trackInfoListeners.forEach((fn) => fn(trackInfoStats));
         } else if (msg.messageType === 'aiExploreRestart') {
           try {
-            const code = 'KeyR';
-            for (const type of ['keydown', 'keyup']) {
-              document.dispatchEvent(new KeyboardEvent(type, { code, key: 'r', bubbles: true, cancelable: true }));
+            const codes = msg.reason === 'lap' ? ['KeyR', 'Enter'] : ['KeyR'];
+            for (const code of codes) {
+              const key = code === 'Enter' ? 'Enter' : 'r';
+              for (const type of ['keydown', 'keyup']) {
+                document.dispatchEvent(new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true }));
+              }
             }
           } catch (err) {
             warn('could not synthesize the restart keypress:', err);
@@ -699,6 +792,66 @@
       if (prevOnWorker) prevOnWorker(worker);
       attach(worker);
     };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 5a. Multi-session dashboard reporting: lets a separate dashboard page (chauffeur-dashboard
+  //    .user.js, same repo) show every tab running this script in this browser side by side -
+  //    e.g. several PolyTrack accounts each racing for their own fastest lap. GM_setValue's store
+  //    is shared across tabs/origins within the same userscript manager install (unlike
+  //    localStorage, which is per-origin and would collide between same-origin tabs anyway), so
+  //    it's used purely as a small cross-tab bulletin board: each tab writes its own row, keyed by
+  //    a per-tab id, on every stats update plus a slow heartbeat; nothing here is read back by
+  //    this script itself, and a missing GM_* (e.g. a userscript manager that denied the grant)
+  //    just silently disables reporting rather than breaking anything else.
+  // ---------------------------------------------------------------------------------------------
+  const DASHBOARD_KEY_PREFIX = 'chauffeur-dash:';
+  const DASHBOARD_URL_HINT = 'https://example.com/#chauffeur-dashboard';
+  const hasGM = typeof GM_setValue === 'function' && typeof GM_deleteValue === 'function';
+
+  let dashboardSessionId;
+  try {
+    dashboardSessionId = sessionStorage.getItem('chauffeur-session-id');
+    if (!dashboardSessionId) {
+      dashboardSessionId = Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem('chauffeur-session-id', dashboardSessionId);
+    }
+  } catch (e) {
+    dashboardSessionId = Math.random().toString(36).slice(2, 10);
+  }
+
+  let dashboardLabel;
+  try {
+    dashboardLabel = sessionStorage.getItem('chauffeur-dashboard-label') || `Tab ${dashboardSessionId}`;
+  } catch (e) {
+    dashboardLabel = `Tab ${dashboardSessionId}`;
+  }
+
+  function updateDashboardRecord(s) {
+    if (!hasGM) return;
+    try {
+      GM_setValue(
+        DASHBOARD_KEY_PREFIX + dashboardSessionId,
+        JSON.stringify({
+          label: dashboardLabel,
+          attempts: s.attempts || 0,
+          bestReward: Number.isFinite(s.bestReward) ? s.bestReward : null,
+          bestLapSec: Number.isFinite(s.bestLapSec) ? s.bestLapSec : null,
+          lastKind: s.lastKind || null,
+          lastLapSec: Number.isFinite(s.lastLapSec) ? s.lastLapSec : null,
+          updatedAt: Date.now(),
+        })
+      );
+    } catch (e) {}
+  }
+
+  if (hasGM) {
+    setInterval(() => updateDashboardRecord(exploreStats), 3000);
+    window.addEventListener('beforeunload', () => {
+      try {
+        GM_deleteValue(DASHBOARD_KEY_PREFIX + dashboardSessionId);
+      } catch (e) {}
+    });
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -885,27 +1038,45 @@
       const warn3 = document.createElement('div');
       warn3.style.cssText = 'opacity:0.7;margin-bottom:6px;';
       warn3.textContent =
-        'Learns a per-checkpoint steering bias from repeated attempts (reward = checkpoints ' +
-        'reached before getting stuck). May find tighter lines or glitchy shortcuts over many ' +
-        'attempts; may also just drive worse for a while. Auto-restart on "stuck" simulates the ' +
-        'R key - unverified against a real play session, restart manually if it doesn\'t fire. ' +
-        'Resets when you reload the page.';
+        'Learns a per-checkpoint steering bias from repeated attempts. Reward = checkpoints ' +
+        'reached before getting stuck, OR (if a lap is actually finished) a time-scored bonus - ' +
+        'both penalized by average distance from the line the AI is tracking (the track\'s own ' +
+        'line, or the world-record ghost\'s line when one is available - see readout below). May ' +
+        'find tighter lines or glitchy shortcuts over many attempts; may also just drive worse for ' +
+        'a while. Auto-restart simulates R (stuck) or R+Enter (lap finished) - unverified against ' +
+        'a real play session, restart manually if it doesn\'t fire. Resets when you reload the page.';
       body.appendChild(warn3);
       addToggle('Enable exploration (needs AI enabled above)', (v) => sendAiMessage({ messageType: 'aiExplore', params: { enabled: v } }), false);
       addSlider('Exploration noise (sigma)', 0.01, 0.3, 0.01, 0.08, (v) => sendAiMessage({ messageType: 'aiExplore', params: { sigma: v } }));
       addSlider('Learning rate (alpha)', 0.01, 0.5, 0.01, 0.15, (v) => sendAiMessage({ messageType: 'aiExplore', params: { alpha: v } }));
       addSlider('Stuck timeout (seconds)', 2, 30, 1, 8, (v) => sendAiMessage({ messageType: 'aiExplore', params: { stuckMs: v * 1000 } }));
+      addSlider('Lap-finish bonus', 0, 200, 5, 50, (v) => sendAiMessage({ messageType: 'aiExplore', params: { lapBonus: v } }));
+      addSlider('Lap time penalty weight', 0, 5, 0.1, 1, (v) => sendAiMessage({ messageType: 'aiExplore', params: { timeWeight: v } }));
+      addSlider('Off-line (WR/track) penalty weight', 0, 2, 0.05, 0.3, (v) => sendAiMessage({ messageType: 'aiExplore', params: { lateralWeight: v } }));
+
+      const trackInfoEl = document.createElement('div');
+      trackInfoEl.style.cssText = 'margin-top:4px;opacity:0.7;';
+      body.appendChild(trackInfoEl);
+      const renderTrackInfo = (t) =>
+        (trackInfoEl.textContent = t.centerlineSource
+          ? `Line source: ${t.centerlineSource}${t.degraded ? ' (degraded)' : ''}`
+          : 'Line source: (waiting for track attach...)');
+      renderTrackInfo(trackInfoStats);
+      trackInfoListeners.push(renderTrackInfo);
 
       const statsEl = document.createElement('div');
       statsEl.style.cssText = 'margin-top:6px;opacity:0.85;white-space:pre-line;';
       body.appendChild(statsEl);
+      const fmtLap = (sec) => (Number.isFinite(sec) ? `${sec.toFixed(2)}s` : '-');
       const renderStats = (s) =>
         (statsEl.textContent =
           `Attempts: ${s.attempts}  Best: ${Number.isFinite(s.bestReward) ? s.bestReward.toFixed(1) : '-'}\n` +
-          `Running avg: ${s.baseline.toFixed(1)}  Learned biases: ${s.thetaSize}` +
+          `Running avg: ${s.baseline.toFixed(1)}  Learned biases: ${s.thetaSize}\n` +
+          `Best lap: ${fmtLap(s.bestLapSec)}  Last: ${s.lastKind || '-'}${s.lastKind === 'lap' ? ` (${fmtLap(s.lastLapSec)})` : ''}` +
           (s.lastError ? `\n! ${s.lastError}` : ''));
       renderStats(exploreStats);
       exploreStatsListeners.push(renderStats);
+      exploreStatsListeners.push(updateDashboardRecord);
 
       const resetLearnBtn = document.createElement('button');
       resetLearnBtn.textContent = 'Forget everything it has learned';
@@ -913,10 +1084,42 @@
         'width:100%;margin-top:4px;background:#2a3356;color:#dfe4ff;border:1px solid #4a63a8;border-radius:4px;padding:6px;cursor:pointer;';
       resetLearnBtn.addEventListener('click', () => {
         sendAiMessage({ messageType: 'aiExplore', resetLearning: true, params: {} });
-        Object.assign(exploreStats, { attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null });
+        Object.assign(exploreStats, {
+          attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null,
+          lastKind: null, lastLapSec: null, bestLapSec: null,
+        });
         renderStats(exploreStats);
+        updateDashboardRecord(exploreStats);
       });
       body.appendChild(resetLearnBtn);
+
+      const sep4 = document.createElement('div');
+      sep4.style.cssText = 'margin:10px 0 2px;font-weight:bold;opacity:0.85;';
+      sep4.textContent = 'Multi-session dashboard';
+      body.appendChild(sep4);
+      const warn4 = document.createElement('div');
+      warn4.style.cssText = 'opacity:0.7;margin-bottom:6px;';
+      warn4.textContent =
+        'Label this tab/account, then open ' + DASHBOARD_URL_HINT + ' in another tab to compare ' +
+        'best lap times across every tab running this script in this browser side by side.';
+      body.appendChild(warn4);
+      const labelRow = document.createElement('div');
+      labelRow.style.cssText = 'margin:4px 0;';
+      const labelInput = document.createElement('input');
+      labelInput.type = 'text';
+      labelInput.value = dashboardLabel;
+      labelInput.placeholder = 'Account label for the dashboard';
+      labelInput.style.cssText =
+        'width:100%;background:#0a0f28;color:#dfe4ff;border:1px solid #4a63a8;border-radius:3px;padding:4px;box-sizing:border-box;';
+      labelInput.addEventListener('change', () => {
+        dashboardLabel = labelInput.value.trim() || dashboardLabel;
+        try {
+          sessionStorage.setItem('chauffeur-dashboard-label', dashboardLabel);
+        } catch (e) {}
+        updateDashboardRecord(exploreStats);
+      });
+      labelRow.appendChild(labelInput);
+      body.appendChild(labelRow);
     };
     waitForApi();
 

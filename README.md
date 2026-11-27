@@ -153,6 +153,65 @@ which is genuinely inside the scope that can see `aiDriver`. Re-verify this fix 
 multi-attempt play session before relying on it; everything above it in this section describes the
 design as intended, not yet re-confirmed end-to-end after the fix.
 
+## v0.4.0: learning from lap time and the world-record ghost (experimental, unverified live)
+
+Two more reward signals on top of the checkpoints-before-stuck one above, both read from data the
+trained backend already computes rather than reverse-engineered from scratch:
+
+- **Finishing a lap.** Reading `main.mod.js`'s own `aiAttach()` confirmed `carState`/`decision`
+  never carry an explicit "lap complete" flag live (the same gap v0.3.5 found for
+  `nextCheckpointIndex`). So a finish is inferred: the checkpoint index (`decision.diag.nci`)
+  wrapping back to (near) zero after the attempt visibly made it partway round the track. When
+  that fires, the reward is a lap-time-scored bonus (`lapBonus + checkpoints - lapSeconds *
+  timeWeight`, all three tunable in the panel) instead of the usual "distance before stuck"
+  reward — large and positive enough that finishing, especially finishing *fast*, always beats
+  getting stuck. Auto-restart after a finish tries both `R` and `Enter` (unlike the stuck case,
+  which only needs `R`), since what screen the game shows after crossing the finish line hasn't
+  been confirmed live — **this detection and the restart that follows it are unverified against a
+  real multi-lap run.**
+- **The world-record ghost.** This did **not** need a new replay-decode pipeline: reading
+  `main.mod.js`'s `LocalBackend` class found it already has one. `_worldRecordCenterline()`
+  fetches the track's leaderboard entries, fetches and replays each recording through the same
+  physics worker, and — if a replay is verified (its decoded frame count matches the recording's
+  claimed length) — builds a centerline directly from *that* trajectory instead of the model's own
+  trained-average line. This already runs on every attach where the track has an `id`/`code`
+  (confirmed true for a real attach, from `aiAttach`'s own `track.getId()` call) — it was never
+  gated behind anything this script controls. What *is* new: `decision.diag.lateral` (the AI's
+  live distance from whatever centerline got picked) is now fed into the exploration reward as a
+  penalty, and a small mixin (`TRACKINFO_MIXIN`) surfaces which centerline source got picked (a
+  `"route from run <id>, verified"` string means it's genuinely tracking the WR ghost; anything
+  else means the normal trained-model line) as a one-line readout in the panel. **Unverified
+  against a real track that actually has leaderboard entries** — if none exist for the track
+  you're testing on, expect the fallback source, not an error.
+
+All of the above only changes the *reward*, not how exploration itself works (same per-checkpoint
+bias search described above) — see `EXPLORE_INIT_MIXIN`/`EXPLORE_MSG_MIXIN`/`TRACKINFO_MIXIN` in
+`chauffeur.user.js` for the exact mixin code and the comments explaining each confirmed vs. assumed
+piece.
+
+## Multi-session dashboard (experimental)
+
+`chauffeur-dashboard.user.js` is a second, independent userscript: open
+`https://example.com/#chauffeur-dashboard` in any tab (install link:
+[chauffeur-dashboard.user.js](https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur-dashboard.user.js))
+and it renders a live table of every other tab currently running `chauffeur.user.js` in the same
+browser — e.g. several offline/local PolyTrack accounts, each racing for their own fastest lap —
+sorted by best lap time, with attempt count and live/stale status. Give each tab a name first,
+from its own debug panel's new "Multi-session dashboard" section.
+
+It works by having `chauffeur.user.js` write its stats into Tampermonkey's `GM_setValue` store
+every few seconds (that store, unlike `localStorage`, is shared across tabs/origins within the
+same userscript-manager install, which is what lets a dashboard on a completely different origin
+see it) and having the dashboard script poll that store twice a second. `example.com` was picked
+only because it's a stable, content-free page Tampermonkey can actually inject a `@match` script
+into (`about:blank`/`data:` URLs aren't reliably supported for that) — nothing is sent there, read
+from there, or cares what that page contains; the fragment check (`#chauffeur-dashboard`) means the
+script does nothing on a normal visit to that page.
+
+**Unverified:** actually running several tabs of the real game simultaneously - whether that's
+even practical given GPU/CPU contention between tabs is untested here, independent of whether the
+dashboard code itself works.
+
 ## `@match` — confirmed for itch.io, guessed elsewhere
 
 Playing PolyTrack from its itch.io page (`kodub.itch.io/polytrack`) actually loads the game from
