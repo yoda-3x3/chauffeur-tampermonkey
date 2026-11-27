@@ -9,6 +9,8 @@
 // @match        *://*.crazygames.com/*
 // @run-at       document-start
 // @grant        none
+// @updateURL    https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
+// @downloadURL  https://raw.githubusercontent.com/yoda-3x3/chauffeur-tampermonkey/main/chauffeur.user.js
 // ==/UserScript==
 
 /*
