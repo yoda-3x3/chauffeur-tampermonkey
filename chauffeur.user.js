@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.4.1
+// @version      0.4.2
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -90,11 +90,6 @@
 
   const log = (...a) => console.log('[chauffeur-standalone]', ...a);
   const warn = (...a) => console.warn('[chauffeur-standalone]', ...a);
-  // TEMPORARY diagnostic (see the Worker-override one below): confirms how early this script's
-  // top-level code actually runs relative to page load, to rule out/in a sandboxing-induced delay.
-  try {
-    log('__diag script top-level running at', performance.now(), 'ms, readyState:', document.readyState);
-  } catch (e) {}
 
   // v0.4.0 added @grant'ed GM_* calls for the dashboard below - Tampermonkey (and most other
   // userscript managers) respond to ANY non-"none" @grant by moving the WHOLE script into a
@@ -567,12 +562,6 @@
     } catch {
       resolved = String(scriptURL);
     }
-    // TEMPORARY diagnostic (remove once the v0.4.1 sandboxing-timing question is settled):
-    // logs every single Worker() call this override actually sees, matched or not, so we can
-    // tell live whether the override is even being reached for the real sim worker at all.
-    try {
-      log('__diag Worker() called:', scriptURL, '-> resolved:', resolved, '-> matches sim worker regex:', SIM_WORKER_RE.test(resolved));
-    } catch (e) {}
     if (!SIM_WORKER_RE.test(resolved)) {
       return new NativeWorker(scriptURL, options);
     }
@@ -800,6 +789,21 @@
               for (const type of ['keydown', 'keyup']) {
                 document.dispatchEvent(new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true }));
               }
+            }
+            // Confirmed live (2026-11-27): after a "lap" restart the race genuinely freezes - no
+            // further aiRaysData/decisions at all (raysReceived stops incrementing), the exact
+            // same frozen state the car sits in right after the very first page load, until
+            // something sends an actual throttle keypress. R/Enter alone don't do this (they
+            // dismiss whatever screen follows a finish, but don't themselves kick off driving) -
+            // "stuck" restarts didn't show this symptom (the car's already mid-track with
+            // inertia), so this kick is scoped to "lap" only to avoid changing what already works.
+            if (msg.reason === 'lap') {
+              setTimeout(() => {
+                document.dispatchEvent(new KeyboardEvent('keydown', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
+                setTimeout(() => {
+                  document.dispatchEvent(new KeyboardEvent('keyup', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
+                }, 300);
+              }, 400);
             }
           } catch (err) {
             warn('could not synthesize the restart keypress:', err);
