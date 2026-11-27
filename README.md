@@ -153,7 +153,7 @@ which is genuinely inside the scope that can see `aiDriver`. Re-verify this fix 
 multi-attempt play session before relying on it; everything above it in this section describes the
 design as intended, not yet re-confirmed end-to-end after the fix.
 
-## v0.4.0: learning from lap time and the world-record ghost (experimental, unverified live)
+## v0.4.x: learning from lap time and the world-record ghost
 
 Two more reward signals on top of the checkpoints-before-stuck one above, both read from data the
 trained backend already computes rather than reverse-engineered from scratch:
@@ -165,10 +165,9 @@ trained backend already computes rather than reverse-engineered from scratch:
   that fires, the reward is a lap-time-scored bonus (`lapBonus + checkpoints - lapSeconds *
   timeWeight`, all three tunable in the panel) instead of the usual "distance before stuck"
   reward — large and positive enough that finishing, especially finishing *fast*, always beats
-  getting stuck. Auto-restart after a finish tries both `R` and `Enter` (unlike the stuck case,
-  which only needs `R`), since what screen the game shows after crossing the finish line hasn't
-  been confirmed live — **this detection and the restart that follows it are unverified against a
-  real multi-lap run.**
+  getting stuck. **Confirmed live (2026-11-27)** on an official track (Summer 1): an exploring
+  attempt genuinely finished a lap, was correctly classified `kind: "lap"` (not `"stuck"`), and
+  recorded a real lap time in the stats readout.
 - **The world-record ghost.** This did **not** need a new replay-decode pipeline: reading
   `main.mod.js`'s `LocalBackend` class found it already has one. `_worldRecordCenterline()`
   fetches the track's leaderboard entries, fetches and replays each recording through the same
@@ -180,16 +179,37 @@ trained backend already computes rather than reverse-engineered from scratch:
   live distance from whatever centerline got picked) is now fed into the exploration reward as a
   penalty, and a small mixin (`TRACKINFO_MIXIN`) surfaces which centerline source got picked (a
   `"route from run <id>, verified"` string means it's genuinely tracking the WR ghost; anything
-  else means the normal trained-model line) as a one-line readout in the panel. **Unverified
-  against a real track that actually has leaderboard entries** — if none exist for the track
-  you're testing on, expect the fallback source, not an error.
+  else means the normal trained-model line) as a one-line readout in the panel. **Confirmed live**:
+  the readout renders (showed `"wr-empirical"` on Summer 1, a fallback source — that track's
+  leaderboard entries didn't yield a *verified* replay, so this hasn't yet been seen picking the
+  WR line itself; try a track with more/cleaner leaderboard entries to see that case).
+
+**A real bug found and fixed along the way (v0.4.0 → v0.4.1, commit `281ac6e`):** adding any
+`@grant` (needed for the dashboard below) makes Tampermonkey sandbox the whole script into its own
+JS realm, where `window`/`globalThis` stop being the real page's. That silently broke the AI
+*entirely* for one version — the debug panel still rendered, but `waitForApi()` never found the
+real `window.ptai`, and the simulation worker was never intercepted. Fixed by routing every
+real-page access through `unsafeWindow` (aliased as `UW` at the top of the script).
+
+**A second real bug (v0.4.2, commit `06916fb`):** confirmed live that a restart (either kind) can
+leave the race fully frozen — no further `aiRaysData`/decisions at all — exactly like the car sits
+right after the very first page load, until an actual throttle keypress arrives. `R`/`Enter` alone
+don't do that; they only dismiss whatever screen follows a finish or respawn. Fixed by also
+synthesizing a brief `ArrowUp` keydown/keyup ~400ms after every restart. This was inconsistent live
+across both "stuck" and "lap" restarts (sometimes a restart resumed driving on its own, sometimes
+it didn't), so the kick now runs unconditionally rather than being scoped to one reason.
+
+Separately (not a regression — already true before this round of changes, and still true):
+whether the simulation worker gets intercepted *at all* on a given page load is flaky — confirmed
+live across several reloads of the same page, ranging from working cleanly to `workers: 0` three
+times in a row. Reload if `ptai.state().workers` reads `0`.
 
 All of the above only changes the *reward*, not how exploration itself works (same per-checkpoint
 bias search described above) — see `EXPLORE_INIT_MIXIN`/`EXPLORE_MSG_MIXIN`/`TRACKINFO_MIXIN` in
 `chauffeur.user.js` for the exact mixin code and the comments explaining each confirmed vs. assumed
 piece.
 
-## Multi-session dashboard (experimental)
+## Multi-session dashboard (experimental, not yet live-tested with multiple tabs)
 
 `chauffeur-dashboard.user.js` is a second, independent userscript: open
 `https://example.com/#chauffeur-dashboard` in any tab (install link:

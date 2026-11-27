@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.4.2
+// @version      0.4.3
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -790,21 +790,21 @@
                 document.dispatchEvent(new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true }));
               }
             }
-            // Confirmed live (2026-11-27): after a "lap" restart the race genuinely freezes - no
-            // further aiRaysData/decisions at all (raysReceived stops incrementing), the exact
-            // same frozen state the car sits in right after the very first page load, until
-            // something sends an actual throttle keypress. R/Enter alone don't do this (they
-            // dismiss whatever screen follows a finish, but don't themselves kick off driving) -
-            // "stuck" restarts didn't show this symptom (the car's already mid-track with
-            // inertia), so this kick is scoped to "lap" only to avoid changing what already works.
-            if (msg.reason === 'lap') {
+            // Confirmed live (2026-11-27): a restart can leave the race fully frozen - no further
+            // aiRaysData/decisions at all (raysReceived stops incrementing), the exact same
+            // frozen state the car sits in right after the very first page load, until something
+            // sends an actual throttle keypress. R/Enter alone don't do this (they dismiss
+            // whatever screen follows a finish/respawn, but don't themselves kick off driving).
+            // Inconsistent live across both "stuck" and "lap" restarts - sometimes a restart
+            // resumes driving on its own, sometimes it doesn't - so this kick now runs after
+            // every restart rather than only "lap", since scoping it to one reason didn't match
+            // what was actually observed.
+            setTimeout(() => {
+              document.dispatchEvent(new KeyboardEvent('keydown', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
               setTimeout(() => {
-                document.dispatchEvent(new KeyboardEvent('keydown', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
-                setTimeout(() => {
-                  document.dispatchEvent(new KeyboardEvent('keyup', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
-                }, 300);
-              }, 400);
-            }
+                document.dispatchEvent(new KeyboardEvent('keyup', { code: 'ArrowUp', key: 'ArrowUp', bubbles: true, cancelable: true }));
+              }, 300);
+            }, 400);
           } catch (err) {
             warn('could not synthesize the restart keypress:', err);
           }
