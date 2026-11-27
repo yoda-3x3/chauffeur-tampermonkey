@@ -71,34 +71,44 @@ it) was run directly against `https://html-classic.itch.zone/html/19260993/` end
 intercepted the simulation-worker creation, fetched and patched the real worker, and the patched
 worker came up with no errors.
 
-## The debug panel: what's real tuning vs. what's just a label
+## The debug panel: the vision/path map, and what's real tuning vs. what can make it drive worse
 
-The user asked for a GUI to see and edit "the points the AI looks for". After reading the
-model's actual code (`ai_mod/polytrack-ai-local-v3.classic.js`, `1.3.1/data/consts.json`), here's
-what's really going on and why the panel is scoped the way it is:
+**Vision lines.** Upstream's own ray overlay draws its lines as 3D objects *in the game world*,
+via the `__ptaiEval` hook — which (as covered above) doesn't exist on the real game, so that
+overlay was always going to be invisible here, independent of anything else. But the underlying
+ray data was never actually gated by that hook — the worker sends it as a plain `aiRaysData`
+`postMessage`, the same message upstream's 3D overlay itself listens for. So the panel now
+listens for that message directly and draws it on its own 2D top-down `<canvas>` instead of
+relying on any 3D scene access: colored lines for each vision raycast (material-colored, same
+palette upstream uses), a white triangle for the car, and a purple line through yellow dots for
+the lookahead path (the next gate, then each lookahead node in order) — literally the path the AI
+is currently planning to follow.
 
-- The AI is a trained neural network. Its only inputs are: distances from a fixed set of
-  raycasts around the car (`consts.json`'s `rayDirs`, baked in per model architecture), and a
-  handful of forward "lookahead" points sampled at **fixed** distances ahead along the track's
-  precomputed centerline (`consts.json`'s `trailOffsets`: `[10, 25, 45, 75, 115, 165]` units).
-  Those offsets are fed directly into the network's observation vector — the model was trained
-  expecting exactly those distances. Making them "editable" wouldn't aim the AI somewhere new;
-  it would just feed the trained network data it's never seen, and it would drive worse, not
-  smarter. So the panel **shows** these (via the existing ray/trail overlay, upstream's own
-  code) but doesn't expose them as draggable points — that would be cosmetic, not functional.
-- What *is* safe to retune live is the layer between the model's output and the actual
-  keypresses: `frameSkip` (how often it re-decides), `steerMax`/`steerDeadband` (how hard and
-  how twitchily it steers), and the min-hold timers for steering/throttle/brake (debounce against
-  flip-flopping). These are plain mutable fields on the driver's post-processing object
-  (`aiDriver.controller` in the worker) that upstream itself mutates the same way for its
-  `setSteerMode`/`setStyle` calls — so the panel's sliders send a small custom message
-  (`aiTuning`, not part of upstream's mod — added here) that the patched worker applies directly
-  to that object, the same way upstream's own code already does it internally.
+**The lookahead points — now genuinely editable, with the honest tradeoff spelled out.** The AI
+is a trained neural network; its only inputs are raycast distances and a handful of forward
+"lookahead" points sampled at distances from `1.3.1/data/consts.json`'s `trailOffsets`
+(`[10, 25, 45, 75, 115, 165]` by default). The model was trained expecting exactly those
+distances fed into its observation vector. Editing them doesn't "aim it somewhere new" the way
+moving a real waypoint would — it changes what the model is asked to look at, and since it never
+saw those distances in training, it can genuinely drive worse. The panel exposes number inputs
+for each distance plus an Apply/Reset pair anyway (sent as a custom `aiTuning` message, applied
+to `aiDriver.backend.assets.consts.trailOffsets` in the patched worker — a plain mutable property
+on the already-loaded model data, confirmed by reading `ai_mod/polytrack-ai-local-v3.classic.js`
+directly), because it was asked for twice; the warning text next to it in the panel is there so
+using it is an informed choice, not a surprise when lap times get worse.
 
-If you want real path-level control (e.g. a different racing line), that lives in
-`1.3.1/data/centerlines.json`/`farhint.json`/`rayonly.json` — per-track trained model data keyed
-by track hash, not a list of edit-friendly waypoints. Reshaping those would mean retraining or
-hand-editing per-track model weights, well beyond "add a GUI slider".
+**What's still risk-free to retune** is the layer between the model's raw output and the actual
+keypresses: `frameSkip` (how often it re-decides), `steerMax`/`steerDeadband` (how hard and how
+twitchily it steers), and the min-hold timers for steering/throttle/brake (debounce against
+flip-flopping). These are plain mutable fields on the driver's post-processing object
+(`aiDriver.controller`) that upstream itself mutates the same way for its own `setSteerMode`/
+`setStyle` calls — never touches what the model sees, only how its decision gets turned into
+input.
+
+If you want to reshape the actual *racing line* rather than just how far ahead the AI samples
+it, that's `1.3.1/data/centerlines.json`/`farhint.json`/`rayonly.json` — per-track trained model
+data keyed by track hash, not a list of waypoints. Changing those means retraining or
+hand-editing per-track model weights, a different project from a GUI slider.
 
 ## `@match` — confirmed for itch.io, guessed elsewhere
 

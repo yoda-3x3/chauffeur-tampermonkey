@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.1.0
+// @version      0.2.0
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -130,7 +130,13 @@
   }
 
   // Our own addition, not in upstream's main.mod.js: lets the debug panel (below) retune the
-  // driver's post-processing live, without touching anything the trained model depends on.
+  // driver's post-processing live, without touching anything the trained model depends on - and,
+  // separately, lets it edit the model's own lookahead sample distances (`trailOffsets`), which
+  // IS touching what the model was trained on (see README: this one can make the AI drive worse,
+  // it's exposed because it was asked for, not because it's risk-free).
+  // `aiDriver` (the public API object) and `aiDriver.backend.assets.consts` (the loaded
+  // consts.json, holding `trailOffsets`) are both plain properties confirmed by reading
+  // ai_mod/polytrack-ai.classic.js and polytrack-ai-local-v3.classic.js directly - not guessed.
   const TUNING_MIXIN = {
     type: 'INSERT',
     token: 'function r(i) {\n            const r = i.data;',
@@ -146,6 +152,9 @@
       '                if ("longMinHold" in p) c.longMinHold = p.longMinHold | 0;\n' +
       '                if ("airLongHold" in p) c.airLongHold = p.airLongHold | 0;\n' +
       '                if ("allowReset" in p) c.allowReset = !!p.allowReset;\n' +
+      '              }\n' +
+      '              if (Array.isArray(r.trailOffsets) && aiDriver && aiDriver.backend && aiDriver.backend.assets && aiDriver.backend.assets.consts) {\n' +
+      '                aiDriver.backend.assets.consts.trailOffsets = r.trailOffsets.map(Number);\n' +
       '              }\n' +
       '              return;\n' +
       '            }\n',
@@ -369,13 +378,157 @@
   injectScript(PAGE_GLUE_URL);
 
   // ---------------------------------------------------------------------------------------------
-  // 4. Debug panel: visualize + tune what the AI is doing right now.
+  // 4. Vision/path map: a 2D top-down canvas showing the AI's sensor rays and the lookahead path
+  //    it's currently following, fed straight from the worker's own `aiRaysData` messages - no
+  //    __ptaiEval/three.js scene needed at all (that was only ever needed for drawing the lines
+  //    as 3D overlays *in the game world*; the underlying ray/path data was always just a plain
+  //    postMessage, independent of that hook). This is what actually fixes "can't see vision
+  //    lines": the data was reaching the page the whole time, nothing was drawing it.
   // ---------------------------------------------------------------------------------------------
-  // See tampermonkey/README.md for what's genuinely safe to tune here vs. what only looks
-  // editable. Short version: the ray/lookahead sample points below are fixed by the trained
-  // model (changing them would just feed it inputs it was never trained on) - they're shown for
-  // visibility only. The sliders control the driver's post-processing of the model's output
-  // (steering smoothing, throttle/brake hold timers, etc.), which is safe to retune live.
+
+  // Mirrors ai_mod/page.js's own `_toCar`: turns a world-space point into a point relative to
+  // the car (position subtracted, then rotated by the car's orientation's inverse). Every
+  // position in an `aiRaysData` message (ray origins/ends, trail nodes, the next-gate point) is
+  // in world space; this is what makes them plottable relative to a car drawn at a fixed spot.
+  function makeToCarFrame(pose) {
+    if (!pose) return (p) => p;
+    const [px, py, pz] = pose.position;
+    const [qx, qy, qz, qw] = pose.quaternion;
+    const c = [
+      1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw),
+      2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw),
+      2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy),
+    ];
+    return (p) => {
+      const dx = p[0] - px, dy = p[1] - py, dz = p[2] - pz;
+      return [c[0] * dx + c[3] * dy + c[6] * dz, c[1] * dx + c[4] * dy + c[7] * dz, c[2] * dx + c[5] * dy + c[8] * dz];
+    };
+  }
+
+  // Same material-color / distance-ramp palette as upstream's 3D overlay (ai_mod/page.js's `c`
+  // object), just reused for 2D lines instead of three.js LineSegments.
+  const RAY_COLORS = ['#737380', '#40f266', '#ff4733', '#59a6ff'];
+  function rayRamp(dist) {
+    const t = 3.7 * Math.min(1, Math.max(0, dist));
+    const f = (shift) => {
+      const n = (shift + t) % 6;
+      return Math.round(255 * (1 - Math.max(0, Math.min(n, 4 - n, 1))));
+    };
+    return `rgb(${f(5)},${f(3)},${f(1)})`;
+  }
+
+  class RayMap {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.scale = 6; // pixels per world unit
+      this.latest = null;
+    }
+    onRaysData(d) {
+      this.latest = d;
+      this.draw();
+    }
+    onRaysClear() {
+      this.latest = null;
+      this.draw();
+    }
+    draw() {
+      const { ctx, canvas } = this;
+      const w = canvas.width, h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#0a0f28';
+      ctx.fillRect(0, 0, w, h);
+      const cx = w / 2, cy = h * 0.72; // car sits a bit below center so more of the look-ahead fits on screen
+      const toScreen = (p) => [cx + p[0] * this.scale, cy - p[2] * this.scale];
+
+      const d = this.latest;
+      if (d) {
+        const toCar = makeToCarFrame(d.pose);
+        const n = d.mats.length;
+        for (let i = 0; i < n; i++) {
+          let origin = i < d.nNear ? d.nearOrigin : d.lookOrigin;
+          if (d.groups) {
+            for (const g of d.groups) {
+              if (i >= g.start && i < g.start + g.count) {
+                origin = g.origin;
+                break;
+              }
+            }
+          }
+          const end = [d.ends[3 * i], d.ends[3 * i + 1], d.ends[3 * i + 2]];
+          const [ox, oy] = toScreen(toCar(origin));
+          const [ex, ey] = toScreen(toCar(end));
+          ctx.strokeStyle = d.dists ? rayRamp(d.dists[i]) : RAY_COLORS[d.mats[i]] || RAY_COLORS[0];
+          ctx.globalAlpha = d.weights ? Math.max(0.15, d.weights[i]) : 0.85;
+          ctx.beginPath();
+          ctx.moveTo(ox, oy);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+
+        // The planned path: from the car's near-ray origin, through the next gate, through each
+        // lookahead node in order - this is literally what the AI is steering toward.
+        if (d.trail) {
+          const pts = [d.nearOrigin, d.trail.gate, ...(d.trail.nodes || [])].map((p) => toScreen(toCar(p)));
+          ctx.strokeStyle = '#bf80ff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+          ctx.stroke();
+          ctx.lineWidth = 1;
+          ctx.fillStyle = '#ffd966';
+          for (const [x, y] of pts.slice(1)) {
+            ctx.beginPath();
+            ctx.arc(x, y, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      // The car itself, drawn fixed (everything above is already car-relative), facing up.
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 9);
+      ctx.lineTo(cx - 6, cy + 7);
+      ctx.lineTo(cx + 6, cy + 7);
+      ctx.closePath();
+      ctx.fill();
+
+      if (!d) {
+        ctx.fillStyle = '#dfe4ffaa';
+        ctx.font = '12px monospace';
+        ctx.fillText('waiting for ray data (enable AI + rays)...', 10, 16);
+      }
+    }
+  }
+
+  let rayMap = null;
+  function wireUpRayMapListener() {
+    const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
+    const attach = (worker) => {
+      worker.addEventListener('message', (e) => {
+        const msg = e.data;
+        if (!msg || typeof msg.messageType !== 'string' || !rayMap) return;
+        if (msg.messageType === 'aiRaysData') rayMap.onRaysData(msg);
+        else if (msg.messageType === 'aiRaysClear') rayMap.onRaysClear();
+      });
+    };
+    bus.workers.forEach(attach);
+    const prevOnWorker = bus.onWorker;
+    bus.onWorker = (worker) => {
+      if (prevOnWorker) prevOnWorker(worker);
+      attach(worker);
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 5. Debug panel: the map above, plus controls to tune the AI and (separately) edit the
+  //    model's own lookahead points. See tampermonkey/README.md for which of these is "safe"
+  //    tuning (the driver's post-processing) vs. which one genuinely feeds the trained model
+  //    something it never saw in training (the lookahead distances) - both are here because
+  //    both were asked for, with that distinction called out instead of hidden.
+  // ---------------------------------------------------------------------------------------------
   window.addEventListener('load', () => setTimeout(injectDebugPanel, 500));
 
   function injectDebugPanel() {
@@ -384,9 +537,10 @@
     const panel = document.createElement('div');
     panel.id = 'chauffeur-debug-panel';
     panel.style.cssText =
-      'position:fixed;top:12px;right:12px;z-index:999999;width:260px;' +
+      'position:fixed;top:12px;right:12px;z-index:999999;width:280px;' +
       'background:#111a3acc;color:#dfe4ff;font:12px/1.4 monospace;' +
-      'border:1px solid #4a63a8;border-radius:8px;padding:10px;backdrop-filter:blur(4px);';
+      'border:1px solid #4a63a8;border-radius:8px;padding:10px;backdrop-filter:blur(4px);' +
+      'max-height:92vh;overflow:auto;';
 
     const title = document.createElement('div');
     title.textContent = 'Chauffeur debug';
@@ -400,13 +554,21 @@
     panel.appendChild(title);
     panel.appendChild(body);
 
-    const note = document.createElement('div');
-    note.style.cssText = 'opacity:0.7;margin-bottom:8px;';
-    note.textContent =
-      'AI toggle + HUD work on the live game. Ray/lookahead overlay needs a hook (__ptaiEval) ' +
-      'the live game doesn\'t expose, so that toggle currently has no visual effect here. ' +
-      'Sliders tune post-processing only, never the model\'s own inputs.';
-    body.appendChild(note);
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    canvas.style.cssText = 'width:100%;border-radius:4px;margin-bottom:8px;';
+    body.appendChild(canvas);
+    rayMap = new RayMap(canvas);
+    rayMap.draw();
+    wireUpRayMapListener();
+
+    const mapLegend = document.createElement('div');
+    mapLegend.style.cssText = 'opacity:0.7;margin-bottom:8px;';
+    mapLegend.textContent =
+      'White triangle = car. Colored lines = vision rays (what it currently senses). ' +
+      'Purple line + yellow dots = the lookahead path it is steering toward.';
+    body.appendChild(mapLegend);
 
     function addToggle(labelText, onChange, initial) {
       const row = document.createElement('label');
@@ -440,11 +602,12 @@
       body.appendChild(row);
     }
 
-    function broadcastTuning(params) {
+    function sendAiMessage(extra) {
       const bus = globalThis.__ptai;
       if (!bus) return;
-      for (const w of bus.workers) w.postMessage({ messageType: 'aiTuning', params });
+      for (const w of bus.workers) w.postMessage({ messageType: 'aiTuning', ...extra });
     }
+    const broadcastTuning = (params) => sendAiMessage({ params });
 
     const waitForApi = () => {
       const api = globalThis.ptai;
@@ -453,9 +616,14 @@
         return;
       }
       addToggle('AI enabled', (v) => api.setEnabled(v), false);
-      addToggle('Show vision rays + lookahead trail', (v) => api.setRays(v), true);
+      addToggle('Show vision rays + lookahead trail (feeds the map above)', (v) => api.setRays(v), true);
       addToggle('Show decision HUD', (v) => api.setHud(v), true);
       addToggle('Manual-assist guide blending', (v) => api.setGuide(v), true);
+
+      const sep1 = document.createElement('div');
+      sep1.style.cssText = 'margin:10px 0 4px;font-weight:bold;opacity:0.85;';
+      sep1.textContent = 'Driver tuning (safe - never changes model inputs)';
+      body.appendChild(sep1);
 
       addSlider('Frame skip (decision rate)', 1, 60, 1, 20, (v) => broadcastTuning({ frameSkip: v }));
       addSlider('Steer max', 0.1, 1, 0.01, 0.45, (v) => broadcastTuning({ steerMax: v }));
@@ -463,6 +631,49 @@
       addSlider('Steer min hold (frames)', 0, 20, 1, 0, (v) => broadcastTuning({ steerMinHold: v }));
       addSlider('Throttle/brake min hold (frames)', 0, 20, 1, 0, (v) => broadcastTuning({ longMinHold: v }));
       addSlider('Airborne long hold (frames)', 0, 20, 1, 0, (v) => broadcastTuning({ airLongHold: v }));
+
+      const sep2 = document.createElement('div');
+      sep2.style.cssText = 'margin:10px 0 2px;font-weight:bold;opacity:0.85;';
+      sep2.textContent = 'Lookahead points (edits the model\'s own inputs)';
+      body.appendChild(sep2);
+      const warn2 = document.createElement('div');
+      warn2.style.cssText = 'opacity:0.7;margin-bottom:6px;';
+      warn2.textContent =
+        'Distances (world units) ahead of the car the AI samples for its path trail (purple ' +
+        'line above). The model was trained on the defaults below - moving these feeds it inputs ' +
+        'it never saw, which can make it drive worse, not smarter.';
+      body.appendChild(warn2);
+
+      const DEFAULT_TRAIL_OFFSETS = [10, 25, 45, 75, 115, 165]; // from upstream's 1.3.1/data/consts.json
+      const offsetsRow = document.createElement('div');
+      offsetsRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;';
+      const offsetInputs = DEFAULT_TRAIL_OFFSETS.map((val) => {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.value = String(val);
+        inp.style.cssText = 'width:48px;background:#0a0f28;color:#dfe4ff;border:1px solid #4a63a8;border-radius:3px;';
+        offsetsRow.appendChild(inp);
+        return inp;
+      });
+      body.appendChild(offsetsRow);
+      const applyBtn = document.createElement('button');
+      applyBtn.textContent = 'Apply lookahead points';
+      applyBtn.style.cssText =
+        'width:100%;margin-bottom:4px;background:#4a63a8;color:#fff;border:none;border-radius:4px;padding:6px;cursor:pointer;';
+      applyBtn.addEventListener('click', () => {
+        const trailOffsets = offsetInputs.map((inp) => Number(inp.value)).filter((n) => Number.isFinite(n));
+        sendAiMessage({ trailOffsets });
+      });
+      body.appendChild(applyBtn);
+      const resetBtn = document.createElement('button');
+      resetBtn.textContent = 'Reset to trained defaults';
+      resetBtn.style.cssText =
+        'width:100%;background:#2a3356;color:#dfe4ff;border:1px solid #4a63a8;border-radius:4px;padding:6px;cursor:pointer;';
+      resetBtn.addEventListener('click', () => {
+        offsetInputs.forEach((inp, i) => (inp.value = String(DEFAULT_TRAIL_OFFSETS[i])));
+        sendAiMessage({ trailOffsets: DEFAULT_TRAIL_OFFSETS });
+      });
+      body.appendChild(resetBtn);
     };
     waitForApi();
 
