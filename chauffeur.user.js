@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.4
+// @version      0.3.5
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -86,7 +86,6 @@
 
   const log = (...a) => console.log('[chauffeur-standalone]', ...a);
   const warn = (...a) => console.warn('[chauffeur-standalone]', ...a);
-  log('script version 0.3.4 active');
 
   // Cosmetic/identifying config some PolyTrack builds read; harmless if ignored.
   window.polytrackModConfiguration = { modName: 'Chauffeur', author: 'cwcinc (standalone port)', unblocked: true };
@@ -250,29 +249,24 @@
       '              }\n' +
       '              if ("enabled" in p) {\n' +
       '                __explore.enabled = !!p.enabled;\n' +
-      '                try {\n' +
-      '                  console.log("[chauffeur-explore] wrap guard:", { wrapped: __explore.wrapped, ' +
-      'hasAiDriver: !!aiDriver, hasController: !!(aiDriver && aiDriver.controller), ' +
-      'beginDecisionType: aiDriver && aiDriver.controller ? typeof aiDriver.controller.beginDecision : "n/a" });\n' +
-      '                } catch (e4) {}\n' +
       '                if (__explore.enabled && !__explore.wrapped && aiDriver && aiDriver.controller && ' +
       'typeof aiDriver.controller.beginDecision === "function") {\n' +
       '                  __explore.wrapped = true;\n' +
       '                  const orig = aiDriver.controller.beginDecision.bind(aiDriver.controller);\n' +
       '                  __exploreStartAttempt();\n' +
-      '                  let __exploreDebugSent = false;\n' +
       '                  aiDriver.controller.beginDecision = function (carState, decision) {\n' +
       '                    try {\n' +
-      '                      if (!__exploreDebugSent) {\n' +
-      '                        __exploreDebugSent = true;\n' +
-      '                        try {\n' +
-      '                          postMessage({ messageType: "aiExploreDebug", carStateType: typeof carState, ' +
-      'carStateKeys: carState ? Object.keys(carState) : null, nextCheckpointIndex: carState ? carState.nextCheckpointIndex : undefined, ' +
-      'decisionKeys: decision ? Object.keys(decision) : null });\n' +
-      '                        } catch (e3) {}\n' +
-      '                      }\n' +
-      '                      if (__explore.enabled && carState && Number.isFinite(carState.nextCheckpointIndex)) {\n' +
-      '                        const bin = carState.nextCheckpointIndex;\n' +
+      // `carState` here is a minimal object (just speedKmh/wheelContact) - it does NOT carry
+      // nextCheckpointIndex despite that being the documented shape elsewhere in upstream's
+      // source. Confirmed live (v0.3.4's one-shot diagnostic): the checkpoint index this build
+      // actually exposes at this call site lives on `decision.diag.nci` instead - `diag` is the
+      // same object upstream's own decision-HUD reads from, built as `nci: i.nextCheckpointIndex`
+      // in the real (richer) carState upstream calls `i` elsewhere. Only populated while the
+      // decision HUD is on (same default as this panel's "Show decision HUD" toggle), so this
+      // reads from `decision`, not `carState`.
+      '                      const nci = decision && decision.diag ? decision.diag.nci : undefined;\n' +
+      '                      if (__explore.enabled && Number.isFinite(nci)) {\n' +
+      '                        const bin = nci;\n' +
       '                        if (bin > __explore.attempt.maxCkpt) {\n' +
       '                          __explore.attempt.maxCkpt = bin;\n' +
       '                          __explore.attempt.lastProgressAt = Date.now();\n' +
