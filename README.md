@@ -135,21 +135,23 @@ can't actually request one. So when the worker decides an attempt is stuck (no c
 progress for the configured timeout), it asks the main thread to simulate the game's own restart
 key (`R`, per the game's own on-page instructions) via a synthetic `KeyboardEvent`.
 
-**What was and wasn't verified.** Everything else in this script was checked against the real,
-live game end-to-end — including this feature's core mechanics: the exact wrapped method
-(`aiDriver.controller.beginDecision`) was confirmed to exist with the expected `(carState,
-decision)` shape by reading the source, and the full bias/stuck-detection/learning-update/
-restart-request pipeline was exercised against the real patched worker from the real game
-(`html-classic.itch.zone`) with synthetic car-state input, with no errors, producing the expected
-`aiExploreStats` then `aiExploreRestart` messages in sequence. What was **not** verified is the
-one piece that requires actually watching a real multi-attempt play session: whether the
-synthetic restart keypress is accepted by the real game (some games ignore synthetic
-`KeyboardEvent`s as an anti-cheat/anti-bot measure - this one does nothing to suggest it does, but
-it was never watched doing it live), and whether the learned bias visibly changes driving
-behavior over many real attempts. If auto-restart doesn't fire, restarting manually (pressing R
-yourself) still lets learning proceed normally - the learning and the restart are independent;
-only the "automatic" part is unconfirmed. Treat this one feature as a first pass you may need to
-debug further, unlike everything else in this script.
+**What's been verified live, and a bug that was fixed.** The restart keypress itself is confirmed:
+with the game's own "stuck" prompt showing, dispatching the same synthetic `KeyboardEvent`
+sequence this script uses does make the real game respawn at the last checkpoint, same as a real
+keypress. Vision is confirmed too: `aiRaysData`/`aiDecision` stream continuously once AI is
+enabled, and the debug panel's ray map matches the car's actual line in real time.
+
+The stuck-detection → learning-update → auto-restart pipeline itself, however, did **not** fire in
+several live tests (clean runs and forced-crash runs alike: zero `aiExploreStats`/
+`aiExploreRestart`/`aiExploreError` messages, no worker errors either, even well past the
+configured stuck timeout). The cause was a closure bug: the wrapping function that patches
+`aiDriver.controller.beginDecision` was defined at the very top of the worker file (an empty-token
+insert, landing outside whatever closure the real bundle wraps itself in), so it could never see
+the bundle's own `aiDriver` variable when called — silently never wrapping, with no error either.
+Fixed by moving that wrap logic inline into the same insertion point used for the tuning sliders,
+which is genuinely inside the scope that can see `aiDriver`. Re-verify this fix against a real
+multi-attempt play session before relying on it; everything above it in this section describes the
+design as intended, not yet re-confirmed end-to-end after the fix.
 
 ## `@match` — confirmed for itch.io, guessed elsewhere
 

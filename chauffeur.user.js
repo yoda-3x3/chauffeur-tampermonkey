@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.3.0
+// @version      0.3.1
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -220,38 +220,17 @@
       'bestReward: __explore.bestReward, thetaSize: __explore.theta.size, lastReward: reward });\n' +
       '  } catch (e) {}\n' +
       '  __exploreStartAttempt();\n' +
-      '}\n' +
-      'function __exploreWrap() {\n' +
-      '  if (__explore.wrapped || !aiDriver || !aiDriver.controller || typeof aiDriver.controller.beginDecision !== "function") return;\n' +
-      '  __explore.wrapped = true;\n' +
-      '  const orig = aiDriver.controller.beginDecision.bind(aiDriver.controller);\n' +
-      '  __exploreStartAttempt();\n' +
-      '  aiDriver.controller.beginDecision = function (carState, decision) {\n' +
-      '    try {\n' +
-      '      if (__explore.enabled && carState && Number.isFinite(carState.nextCheckpointIndex)) {\n' +
-      '        const bin = carState.nextCheckpointIndex;\n' +
-      '        if (bin > __explore.attempt.maxCkpt) {\n' +
-      '          __explore.attempt.maxCkpt = bin;\n' +
-      '          __explore.attempt.lastProgressAt = Date.now();\n' +
-      '        }\n' +
-      '        const eps = __exploreSample(bin);\n' +
-      '        const bias = (__explore.theta.get(bin) || 0) + eps;\n' +
-      '        const biasedSteer = Math.max(-1, Math.min(1, (decision.steer || 0) + bias));\n' +
-      '        decision = Object.assign({}, decision, { steer: biasedSteer });\n' +
-      '        const stuckFor = Date.now() - __explore.attempt.lastProgressAt;\n' +
-      '        if (stuckFor > __explore.stuckMs) {\n' +
-      '          const reward = __explore.attempt.maxCkpt - stuckFor / 60000;\n' +
-      '          __exploreEndAttempt(reward);\n' +
-      '          try { postMessage({ messageType: "aiExploreRestart" }); } catch (e) {}\n' +
-      '        }\n' +
-      '      }\n' +
-      '    } catch (err) {\n' +
-      '      try { postMessage({ messageType: "aiExploreError", message: String((err && err.message) || err) }); } catch (e2) {}\n' +
-      '    }\n' +
-      '    return orig(carState, decision);\n' +
-      '  };\n' +
       '}\n',
   };
+  // `__exploreWrap` (below) is deliberately NOT part of this mixin: it reads the bundle's own
+  // `aiDriver` variable, and this mixin's empty INSERT token puts its code at the very top of the
+  // worker file, outside whatever closure the real bundle wraps itself in. A function defined
+  // there closes over *that* top-level scope regardless of where it's later called from, so if
+  // `aiDriver` only exists inside the bundle's own closure, this function would never see it -
+  // silently never wrapping, with no error (confirmed live: exploration's stuck-detect/restart
+  // never fired, with zero aiExplore* messages and no worker errors, across several clean runs).
+  // Fixed by inlining the wrap logic directly into EXPLORE_MSG_MIXIN below, which inserts at the
+  // same token as TUNING_MIXIN - i.e. genuinely inside the scope that can see `aiDriver`.
 
   const EXPLORE_MSG_MIXIN = {
     type: 'INSERT',
@@ -270,10 +249,37 @@
       '              }\n' +
       '              if ("enabled" in p) {\n' +
       '                __explore.enabled = !!p.enabled;\n' +
-      '                if (__explore.enabled) {\n' +
-      '                  __exploreWrap();\n' +
-      '                  if (aiDriver && aiDriver.controller) aiDriver.controller.allowReset = true;\n' +
+      '                if (__explore.enabled && !__explore.wrapped && aiDriver && aiDriver.controller && ' +
+      'typeof aiDriver.controller.beginDecision === "function") {\n' +
+      '                  __explore.wrapped = true;\n' +
+      '                  const orig = aiDriver.controller.beginDecision.bind(aiDriver.controller);\n' +
+      '                  __exploreStartAttempt();\n' +
+      '                  aiDriver.controller.beginDecision = function (carState, decision) {\n' +
+      '                    try {\n' +
+      '                      if (__explore.enabled && carState && Number.isFinite(carState.nextCheckpointIndex)) {\n' +
+      '                        const bin = carState.nextCheckpointIndex;\n' +
+      '                        if (bin > __explore.attempt.maxCkpt) {\n' +
+      '                          __explore.attempt.maxCkpt = bin;\n' +
+      '                          __explore.attempt.lastProgressAt = Date.now();\n' +
+      '                        }\n' +
+      '                        const eps = __exploreSample(bin);\n' +
+      '                        const bias = (__explore.theta.get(bin) || 0) + eps;\n' +
+      '                        const biasedSteer = Math.max(-1, Math.min(1, (decision.steer || 0) + bias));\n' +
+      '                        decision = Object.assign({}, decision, { steer: biasedSteer });\n' +
+      '                        const stuckFor = Date.now() - __explore.attempt.lastProgressAt;\n' +
+      '                        if (stuckFor > __explore.stuckMs) {\n' +
+      '                          const reward = __explore.attempt.maxCkpt - stuckFor / 60000;\n' +
+      '                          __exploreEndAttempt(reward);\n' +
+      '                          try { postMessage({ messageType: "aiExploreRestart" }); } catch (e) {}\n' +
+      '                        }\n' +
+      '                      }\n' +
+      '                    } catch (err) {\n' +
+      '                      try { postMessage({ messageType: "aiExploreError", message: String((err && err.message) || err) }); } catch (e2) {}\n' +
+      '                    }\n' +
+      '                    return orig(carState, decision);\n' +
+      '                  };\n' +
       '                }\n' +
+      '                if (aiDriver && aiDriver.controller) aiDriver.controller.allowReset = true;\n' +
       '              }\n' +
       '              return;\n' +
       '            }\n',
@@ -644,16 +650,13 @@
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Main-thread half of the experimental explorer (see EXPLORE_INIT_MIXIN above for the worker
-  // half). The worker can decide an attempt is stuck and ask for a restart, but it genuinely
-  // cannot trigger one itself (confirmed by reading `tickInputs` - its own `reset` flag only
-  // notifies the AI a reset already happened, it doesn't request one). So "restarting" here means
-  // simulating the same key the game's own instructions name for it: R or Enter. This part is the
-  // least certain piece of the whole script - it was never confirmed to actually make the live
-  // game restart (that would mean watching a real crash-and-recover happen), only that dispatching
-  // the event doesn't throw. If it doesn't work for you, restart manually; the learning itself
-  // (the bias updates) still happens correctly either way, it'll just wait at the stuck point
-  // until you restart by hand instead of doing it automatically.
+  // Main-thread half of the experimental explorer (see EXPLORE_INIT_MIXIN and EXPLORE_MSG_MIXIN
+  // above for the worker half). The worker can decide an attempt is stuck and ask for a restart,
+  // but it genuinely cannot trigger one itself (confirmed by reading `tickInputs` - its own
+  // `reset` flag only notifies the AI a reset already happened, it doesn't request one). So
+  // "restarting" here means simulating the same key the game's own instructions name for it: R.
+  // Confirmed live: dispatching that synthetic keydown/keyup while the game's own "stuck" prompt
+  // is showing does make it respawn at the last checkpoint, same as a real keypress would.
   // ---------------------------------------------------------------------------------------------
   const exploreStats = { attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null };
   let exploreStatsListeners = [];
