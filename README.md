@@ -110,6 +110,47 @@ it, that's `1.3.1/data/centerlines.json`/`farhint.json`/`rayonly.json` — per-t
 data keyed by track hash, not a list of waypoints. Changing those means retraining or
 hand-editing per-track model weights, a different project from a GUI slider.
 
+## Autonomous exploration (experimental — read this before turning it on)
+
+A separate, optional feature: the "Autonomous exploration" section of the panel adds an online
+learning layer on top of the pretrained model, instead of just running it. The model itself is
+never retrained or modified — this adds a small per-checkpoint steering bias on top of its output
+and learns that bias from repeated attempts, so it can gradually find a tighter (or, sometimes,
+just worse) line than the trained model alone would drive, including — possibly, given enough
+attempts — an actual shortcut, if a track geometry quirk allows one within what the physics
+engine permits (it can't clip through solid geometry; it can potentially find things like an
+early apex, a wall-grazing line, or a ramp that cuts a corner).
+
+**How it learns:** a plain evolution-strategy / REINFORCE search, not deep RL. For each checkpoint
+segment it reaches, it samples a random steering nudge once per attempt; the attempt's reward
+(checkpoints reached before getting stuck, time-penalized) is compared against a running average,
+and if it beat the average, that nudge is kept and nudged further in future attempts — otherwise
+it fades back out. Learned biases live only in the worker's memory for the current page session;
+reloading forgets everything (there's a "Forget everything it has learned" button for the same
+effect without reloading).
+
+**How attempts restart automatically:** reading `ai_mod/polytrack-ai.classic.js`'s `tickInputs`
+confirmed its own `reset` input only *notifies* the AI a reset already happened elsewhere — it
+can't actually request one. So when the worker decides an attempt is stuck (no checkpoint
+progress for the configured timeout), it asks the main thread to simulate the game's own restart
+key (`R`, per the game's own on-page instructions) via a synthetic `KeyboardEvent`.
+
+**What was and wasn't verified.** Everything else in this script was checked against the real,
+live game end-to-end — including this feature's core mechanics: the exact wrapped method
+(`aiDriver.controller.beginDecision`) was confirmed to exist with the expected `(carState,
+decision)` shape by reading the source, and the full bias/stuck-detection/learning-update/
+restart-request pipeline was exercised against the real patched worker from the real game
+(`html-classic.itch.zone`) with synthetic car-state input, with no errors, producing the expected
+`aiExploreStats` then `aiExploreRestart` messages in sequence. What was **not** verified is the
+one piece that requires actually watching a real multi-attempt play session: whether the
+synthetic restart keypress is accepted by the real game (some games ignore synthetic
+`KeyboardEvent`s as an anti-cheat/anti-bot measure - this one does nothing to suggest it does, but
+it was never watched doing it live), and whether the learned bias visibly changes driving
+behavior over many real attempts. If auto-restart doesn't fire, restarting manually (pressing R
+yourself) still lets learning proceed normally - the learning and the restart are independent;
+only the "automatic" part is unconfirmed. Treat this one feature as a first pass you may need to
+debug further, unlike everything else in this script.
+
 ## `@match` — confirmed for itch.io, guessed elsewhere
 
 Playing PolyTrack from its itch.io page (`kodub.itch.io/polytrack`) actually loads the game from

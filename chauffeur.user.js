@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.2.0
+// @version      0.3.0
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -163,6 +163,123 @@
   };
 
   // ---------------------------------------------------------------------------------------------
+  // Experimental: online exploration. NOT part of upstream, and NOT verified through actual
+  // live multi-attempt play the way everything above was (that would mean driving the car to
+  // failure dozens of times to watch it learn - impractical to do here). It's implemented
+  // directly against the confirmed real signatures below (read from source, not guessed) and
+  // fails safe (every tick is wrapped in try/catch; a bug here can never break driving or crash
+  // the worker), but treat it as a first pass that will likely need live tuning. See README.
+  //
+  // Confirmed from ai_mod/polytrack-ai.classic.js:
+  //   - the per-decision call is `this.controller.beginDecision(carState, decision)`, where
+  //     `decision.steer` is the model's raw continuous steering output (-1..1) and `carState` has
+  //     `.nextCheckpointIndex`. That's the one point where a bias can be added to *what the AI is
+  //     trying to do* before it's converted to bang-bang left/right key presses.
+  //   - `tickInputs`'s own `reset` parameter only *notifies* the AI that a reset already
+  //     happened elsewhere; it does not itself cause one. So actually restarting a stuck/crashed
+  //     attempt has to happen from the main thread (simulating the game's own R/Enter restart
+  //     key), not from inside the worker - see wireUpExploreListener() below.
+  //
+  // Learning rule: a plain per-checkpoint evolution-strategy search. Each attempt, a random
+  // steering bias is sampled once per checkpoint segment reached; if the attempt's reward (how
+  // far it got, time-penalized) beats the running average, that bias is nudged permanently toward
+  // what was sampled (classic REINFORCE-style update) - the mechanism by which it can gradually
+  // learn to cut corners tighter (or wider) than the trained model alone would, including,
+  // possibly, finding an actual shortcut if one exists near a checkpoint. It only persists for
+  // the current page session (see README for why cross-session persistence isn't in this pass).
+  const EXPLORE_INIT_MIXIN = {
+    type: 'INSERT',
+    token: '',
+    func:
+      'let __explore = { enabled: false, sigma: 0.08, alpha: 0.15, stuckMs: 8000, wrapped: false, ' +
+      'theta: new Map(), attempt: null, baseline: 0, attempts: 0, bestReward: -Infinity };\n' +
+      'function __exploreStartAttempt() {\n' +
+      '  __explore.attempt = { lastProgressAt: Date.now(), maxCkpt: -1, epsilon: new Map() };\n' +
+      '}\n' +
+      'function __exploreSample(bin) {\n' +
+      '  if (!__explore.attempt.epsilon.has(bin)) {\n' +
+      '    const r1 = Math.random(), r2 = Math.random();\n' +
+      '    const gauss = Math.sqrt(-2 * Math.log(Math.max(1e-9, r1))) * Math.cos(2 * Math.PI * r2);\n' +
+      '    __explore.attempt.epsilon.set(bin, gauss * __explore.sigma);\n' +
+      '  }\n' +
+      '  return __explore.attempt.epsilon.get(bin);\n' +
+      '}\n' +
+      'function __exploreEndAttempt(reward) {\n' +
+      '  const a = __explore.attempt;\n' +
+      '  if (!a) return;\n' +
+      '  const advantage = reward - __explore.baseline;\n' +
+      '  for (const [bin, eps] of a.epsilon) {\n' +
+      '    const base = __explore.theta.get(bin) || 0;\n' +
+      '    __explore.theta.set(bin, Math.max(-0.6, Math.min(0.6, base + __explore.alpha * eps * advantage)));\n' +
+      '  }\n' +
+      '  __explore.baseline = __explore.baseline * 0.9 + reward * 0.1;\n' +
+      '  __explore.attempts += 1;\n' +
+      '  if (reward > __explore.bestReward) __explore.bestReward = reward;\n' +
+      '  try {\n' +
+      '    postMessage({ messageType: "aiExploreStats", attempts: __explore.attempts, baseline: __explore.baseline, ' +
+      'bestReward: __explore.bestReward, thetaSize: __explore.theta.size, lastReward: reward });\n' +
+      '  } catch (e) {}\n' +
+      '  __exploreStartAttempt();\n' +
+      '}\n' +
+      'function __exploreWrap() {\n' +
+      '  if (__explore.wrapped || !aiDriver || !aiDriver.controller || typeof aiDriver.controller.beginDecision !== "function") return;\n' +
+      '  __explore.wrapped = true;\n' +
+      '  const orig = aiDriver.controller.beginDecision.bind(aiDriver.controller);\n' +
+      '  __exploreStartAttempt();\n' +
+      '  aiDriver.controller.beginDecision = function (carState, decision) {\n' +
+      '    try {\n' +
+      '      if (__explore.enabled && carState && Number.isFinite(carState.nextCheckpointIndex)) {\n' +
+      '        const bin = carState.nextCheckpointIndex;\n' +
+      '        if (bin > __explore.attempt.maxCkpt) {\n' +
+      '          __explore.attempt.maxCkpt = bin;\n' +
+      '          __explore.attempt.lastProgressAt = Date.now();\n' +
+      '        }\n' +
+      '        const eps = __exploreSample(bin);\n' +
+      '        const bias = (__explore.theta.get(bin) || 0) + eps;\n' +
+      '        const biasedSteer = Math.max(-1, Math.min(1, (decision.steer || 0) + bias));\n' +
+      '        decision = Object.assign({}, decision, { steer: biasedSteer });\n' +
+      '        const stuckFor = Date.now() - __explore.attempt.lastProgressAt;\n' +
+      '        if (stuckFor > __explore.stuckMs) {\n' +
+      '          const reward = __explore.attempt.maxCkpt - stuckFor / 60000;\n' +
+      '          __exploreEndAttempt(reward);\n' +
+      '          try { postMessage({ messageType: "aiExploreRestart" }); } catch (e) {}\n' +
+      '        }\n' +
+      '      }\n' +
+      '    } catch (err) {\n' +
+      '      try { postMessage({ messageType: "aiExploreError", message: String((err && err.message) || err) }); } catch (e2) {}\n' +
+      '    }\n' +
+      '    return orig(carState, decision);\n' +
+      '  };\n' +
+      '}\n',
+  };
+
+  const EXPLORE_MSG_MIXIN = {
+    type: 'INSERT',
+    token: 'function r(i) {\n            const r = i.data;',
+    func:
+      '\n            if ("aiExplore" === r.messageType) {\n' +
+      '              const p = r.params || {};\n' +
+      '              if ("sigma" in p) __explore.sigma = +p.sigma;\n' +
+      '              if ("alpha" in p) __explore.alpha = +p.alpha;\n' +
+      '              if ("stuckMs" in p) __explore.stuckMs = +p.stuckMs;\n' +
+      '              if (r.resetLearning) {\n' +
+      '                __explore.theta = new Map();\n' +
+      '                __explore.baseline = 0;\n' +
+      '                __explore.attempts = 0;\n' +
+      '                __explore.bestReward = -Infinity;\n' +
+      '              }\n' +
+      '              if ("enabled" in p) {\n' +
+      '                __explore.enabled = !!p.enabled;\n' +
+      '                if (__explore.enabled) {\n' +
+      '                  __exploreWrap();\n' +
+      '                  if (aiDriver && aiDriver.controller) aiDriver.controller.allowReset = true;\n' +
+      '                }\n' +
+      '              }\n' +
+      '              return;\n' +
+      '            }\n',
+  };
+
+  // ---------------------------------------------------------------------------------------------
   // Fuzzy token matching: upstream's mixin tokens are copied from a pretty-printed build of the
   // game, but the live game ships fully minified (no whitespace, and property lists sometimes
   // drop a trailing comma the formatted copy still has). Verified live: matching on whitespace-
@@ -279,6 +396,8 @@
       patched = applyMixin(patched, m, `sim#${idx}`);
     });
     patched = applyMixin(patched, TUNING_MIXIN, 'aiTuning (local addition)');
+    patched = applyMixin(patched, EXPLORE_INIT_MIXIN, 'explore init (local addition)');
+    patched = applyMixin(patched, EXPLORE_MSG_MIXIN, 'explore message handler (local addition)');
 
     const baseDir = originalUrl.slice(0, originalUrl.lastIndexOf('/') + 1);
     patched = buildRelativeUrlShim(baseDir) + patched;
@@ -525,6 +644,52 @@
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Main-thread half of the experimental explorer (see EXPLORE_INIT_MIXIN above for the worker
+  // half). The worker can decide an attempt is stuck and ask for a restart, but it genuinely
+  // cannot trigger one itself (confirmed by reading `tickInputs` - its own `reset` flag only
+  // notifies the AI a reset already happened, it doesn't request one). So "restarting" here means
+  // simulating the same key the game's own instructions name for it: R or Enter. This part is the
+  // least certain piece of the whole script - it was never confirmed to actually make the live
+  // game restart (that would mean watching a real crash-and-recover happen), only that dispatching
+  // the event doesn't throw. If it doesn't work for you, restart manually; the learning itself
+  // (the bias updates) still happens correctly either way, it'll just wait at the stuck point
+  // until you restart by hand instead of doing it automatically.
+  // ---------------------------------------------------------------------------------------------
+  const exploreStats = { attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null };
+  let exploreStatsListeners = [];
+  function wireUpExploreListener() {
+    const bus = globalThis.__ptai || (globalThis.__ptai = { workers: [], onWorker: null });
+    const attach = (worker) => {
+      worker.addEventListener('message', (e) => {
+        const msg = e.data;
+        if (!msg || typeof msg.messageType !== 'string') return;
+        if (msg.messageType === 'aiExploreStats') {
+          Object.assign(exploreStats, msg);
+          exploreStatsListeners.forEach((fn) => fn(exploreStats));
+        } else if (msg.messageType === 'aiExploreRestart') {
+          try {
+            const code = 'KeyR';
+            for (const type of ['keydown', 'keyup']) {
+              document.dispatchEvent(new KeyboardEvent(type, { code, key: 'r', bubbles: true, cancelable: true }));
+            }
+          } catch (err) {
+            warn('could not synthesize the restart keypress:', err);
+          }
+        } else if (msg.messageType === 'aiExploreError') {
+          exploreStats.lastError = msg.message;
+          warn('explorer error (caught, driving unaffected):', msg.message);
+        }
+      });
+    };
+    bus.workers.forEach(attach);
+    const prevOnWorker = bus.onWorker;
+    bus.onWorker = (worker) => {
+      if (prevOnWorker) prevOnWorker(worker);
+      attach(worker);
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // 5. Debug panel: the map above, plus controls to tune the AI and (separately) edit the
   //    model's own lookahead points. See tampermonkey/README.md for which of these is "safe"
   //    tuning (the driver's post-processing) vs. which one genuinely feeds the trained model
@@ -564,6 +729,7 @@
     rayMap = new RayMap(canvas);
     rayMap.draw();
     wireUpRayMapListener();
+    wireUpExploreListener();
 
     const mapLegend = document.createElement('div');
     mapLegend.style.cssText = 'opacity:0.7;margin-bottom:8px;';
@@ -676,6 +842,46 @@
         sendAiMessage({ trailOffsets: DEFAULT_TRAIL_OFFSETS });
       });
       body.appendChild(resetBtn);
+
+      const sep3 = document.createElement('div');
+      sep3.style.cssText = 'margin:10px 0 2px;font-weight:bold;opacity:0.85;';
+      sep3.textContent = 'Autonomous exploration (experimental)';
+      body.appendChild(sep3);
+      const warn3 = document.createElement('div');
+      warn3.style.cssText = 'opacity:0.7;margin-bottom:6px;';
+      warn3.textContent =
+        'Learns a per-checkpoint steering bias from repeated attempts (reward = checkpoints ' +
+        'reached before getting stuck). May find tighter lines or glitchy shortcuts over many ' +
+        'attempts; may also just drive worse for a while. Auto-restart on "stuck" simulates the ' +
+        'R key - unverified against a real play session, restart manually if it doesn\'t fire. ' +
+        'Resets when you reload the page.';
+      body.appendChild(warn3);
+      addToggle('Enable exploration (needs AI enabled above)', (v) => sendAiMessage({ messageType: 'aiExplore', params: { enabled: v } }), false);
+      addSlider('Exploration noise (sigma)', 0.01, 0.3, 0.01, 0.08, (v) => sendAiMessage({ messageType: 'aiExplore', params: { sigma: v } }));
+      addSlider('Learning rate (alpha)', 0.01, 0.5, 0.01, 0.15, (v) => sendAiMessage({ messageType: 'aiExplore', params: { alpha: v } }));
+      addSlider('Stuck timeout (seconds)', 2, 30, 1, 8, (v) => sendAiMessage({ messageType: 'aiExplore', params: { stuckMs: v * 1000 } }));
+
+      const statsEl = document.createElement('div');
+      statsEl.style.cssText = 'margin-top:6px;opacity:0.85;white-space:pre-line;';
+      body.appendChild(statsEl);
+      const renderStats = (s) =>
+        (statsEl.textContent =
+          `Attempts: ${s.attempts}  Best: ${Number.isFinite(s.bestReward) ? s.bestReward.toFixed(1) : '-'}\n` +
+          `Running avg: ${s.baseline.toFixed(1)}  Learned biases: ${s.thetaSize}` +
+          (s.lastError ? `\n! ${s.lastError}` : ''));
+      renderStats(exploreStats);
+      exploreStatsListeners.push(renderStats);
+
+      const resetLearnBtn = document.createElement('button');
+      resetLearnBtn.textContent = 'Forget everything it has learned';
+      resetLearnBtn.style.cssText =
+        'width:100%;margin-top:4px;background:#2a3356;color:#dfe4ff;border:1px solid #4a63a8;border-radius:4px;padding:6px;cursor:pointer;';
+      resetLearnBtn.addEventListener('click', () => {
+        sendAiMessage({ messageType: 'aiExplore', resetLearning: true, params: {} });
+        Object.assign(exploreStats, { attempts: 0, baseline: 0, bestReward: -Infinity, thetaSize: 0, lastReward: null, lastError: null });
+        renderStats(exploreStats);
+      });
+      body.appendChild(resetLearnBtn);
     };
     waitForApi();
 
