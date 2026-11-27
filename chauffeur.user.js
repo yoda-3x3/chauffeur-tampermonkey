@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chauffeur (standalone)
 // @namespace    chauffeur-standalone
-// @version      0.4.0
+// @version      0.4.1
 // @description  Runs the Chauffeur AI driver + a ray/lookahead debug panel directly on the real PolyTrack site, without needing PolyModLoader installed.
 // @author       (community port, not affiliated with cwcinc)
 // @match        *://*.itch.zone/*
@@ -90,6 +90,11 @@
 
   const log = (...a) => console.log('[chauffeur-standalone]', ...a);
   const warn = (...a) => console.warn('[chauffeur-standalone]', ...a);
+  // TEMPORARY diagnostic (see the Worker-override one below): confirms how early this script's
+  // top-level code actually runs relative to page load, to rule out/in a sandboxing-induced delay.
+  try {
+    log('__diag script top-level running at', performance.now(), 'ms, readyState:', document.readyState);
+  } catch (e) {}
 
   // v0.4.0 added @grant'ed GM_* calls for the dashboard below - Tampermonkey (and most other
   // userscript managers) respond to ANY non-"none" @grant by moving the WHOLE script into a
@@ -562,6 +567,12 @@
     } catch {
       resolved = String(scriptURL);
     }
+    // TEMPORARY diagnostic (remove once the v0.4.1 sandboxing-timing question is settled):
+    // logs every single Worker() call this override actually sees, matched or not, so we can
+    // tell live whether the override is even being reached for the real sim worker at all.
+    try {
+      log('__diag Worker() called:', scriptURL, '-> resolved:', resolved, '-> matches sim worker regex:', SIM_WORKER_RE.test(resolved));
+    } catch (e) {}
     if (!SIM_WORKER_RE.test(resolved)) {
       return new NativeWorker(scriptURL, options);
     }
